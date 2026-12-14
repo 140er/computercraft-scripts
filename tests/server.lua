@@ -1206,4 +1206,51 @@ return function(test, equal, read, mocks)
     h.exchange()
     equal(#h.arCalls, calls)
   end)
+
+  test("status packets from a busy fleet save once per 5 seconds, news saves at once", function()
+    local m = new()
+    m.start(serverCode)
+    local saves, open = 0, m.env.fs.open
+    m.env.fs.open = function(path, mode)
+      if path == "server.state.tmp" and mode == "w" then saves = saves + 1 end
+      return open(path, mode)
+    end
+    m.status(1, { type = "status", status = "first" })
+    equal(m.state().bots[1].status.status, "first") -- a new bot is news
+    equal(saves, 1)
+    for i = 1, 20 do m.status(1, { type = "status", status = "step " .. i, x = i, y = 0, z = 0 }) end
+    equal(saves, 1)
+    equal(m.state().bots[1].status.status, "first")
+    equal(m.request({ type = "state" }).bots[1].status.status, "step 20") -- live answers are current
+    m.advance(4)
+    equal(saves, 1)
+    m.advance(1)
+    equal(saves, 2)
+    equal(m.state().bots[1].status.status, "step 20")
+    equal(m.state().bots[1].position, { x = 20, y = 0, z = 0 })
+    m.advance(10)
+    equal(saves, 2) -- nothing new: no more writes
+    m.status(1, { type = "status", status = "quiet" }) -- the last save is old: at once
+    equal(m.state().bots[1].status.status, "quiet")
+    m.status(1, { type = "status", status = "LOST", lastError = "LOST at 1,2,3" })
+    equal(m.state().bots[1].error, "LOST at 1,2,3") -- an error is news
+    m.status(1, { type = "status", status = "LOST", lastError = "LOST at 1,2,3", x = 9, y = 9, z = 9 })
+    equal(m.state().bots[1].position, nil)
+    m.request({ type = "register", kind = "relay" }, 4) -- everything else still saves at once
+    equal(m.state().bots[1].position, { x = 9, y = 9, z = 9 })
+    local restored = new()
+    for path, text in pairs(m.files) do restored.files[path] = text end
+    restored.start(serverCode)
+    equal(restored.state().bots[1].position, { x = 9, y = 9, z = 9 })
+  end)
+
+  test("fleet.saveEvery 0 saves on every status packet", function()
+    local m = new()
+    m.env.settings = { get = function(name) if name == "fleet.saveEvery" then return 0 end end }
+    m.start(serverCode)
+    for i = 1, 3 do
+      m.status(1, { type = "status", status = "step " .. i })
+      equal(m.state().bots[1].status.status, "step " .. i)
+    end
+  end)
 end

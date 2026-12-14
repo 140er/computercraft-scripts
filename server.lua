@@ -52,7 +52,15 @@ local function copy(value, parents)
   parents[value] = nil
   return result
 end
+-- A busy fleet sends several status packets a second and a save rewrites the whole state
+-- file. A packet that adds no log line (no join, no new error) is saved at once only when
+-- the last save is this old; otherwise the 1-second timer saves it once the time is up.
+-- Orders, hub state, registrations and code versions still save at once.
+-- `set fleet.saveEvery 0` saves on every packet again.
+local SAVE_EVERY = (tonumber(settings and settings.get("fleet.saveEvery")) or 5) * 1000
+local saving = { at = -math.huge, late = false, logged = 0 }
 local function log(kind, id, text)
+  saving.logged = saving.logged + 1
   state.log[#state.log + 1] = { at = now(), kind = kind, id = id, text = tostring(text):sub(1, 256) }
   while #state.log > 200 do table.remove(state.log, 1) end
 end
@@ -99,9 +107,17 @@ local function writeFile(path, text, cache)
 end
 local function save()
   local ok, text = pcall(function() return textutils.serialize(copy(state), { compact = true }) end)
-  if ok then return writeFile(STATE_FILE, text) end
+  if ok then
+    ok = writeFile(STATE_FILE, text)
+    if ok then saving.at, saving.late = now(), false end
+    return ok
+  end
   log("state_error", nil, text)
   return false
+end
+local function saveDue() -- after a disk error every packet saves again, as it always did
+  local age = now() - saving.at
+  return diskFull or age >= SAVE_EVERY or age < 0
 end
 
 local args = { ... }
@@ -825,8 +841,9 @@ local function network()
       elseif BOTS[proto] and (m.type == "status" or tostring(m.type):match("_state$")
         or proto == "roomsorter_stock" or (proto == "turtlefactory" and m.state)) then
         if proto == "minearmy" and m.type == "panel_state" then hubPanel = m end
+        local logged = saving.logged
         status(id, m, proto)
-        save()
+        if saving.logged ~= logged or saveDue() then save() else saving.late = true end
       end
     elseif ev == "timer" and id == timer then
       ticks = ticks + 1
@@ -836,6 +853,7 @@ local function network()
           rednet.broadcast({ cmd = "status" }, p)
         end
       end
+      if saving.late and saveDue() then save() end
       retryOrders()
       if V and ui.cam and (ui.tab == "3d" or ui.tab == "fleet") then V.tick(ui.cam) end
       -- The 3D view turns: redraw every second while it shows, else every 5 seconds
@@ -888,5 +906,6 @@ local function gpuLoop()
 end
 
 local ok, err = pcall(parallel.waitForAny, network, refresh, meshLoop, gpuLoop)
+if saving.late then save() end
 if ar then pcall(function() ar.clear() ar.update() end) end
 if not ok then error(err, 0) end
